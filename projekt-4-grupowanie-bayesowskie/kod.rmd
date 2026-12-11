@@ -1,0 +1,404 @@
+---
+title: "Projekt 4."
+author: "Wiktoria Bąk, Kinga Maciasz, Andżelika Wójcik"
+date: "`r Sys.Date()`"
+output:   
+  prettydoc::html_pretty:
+    theme: cayman
+    toc: yes
+---
+
+# Polecenie
+
+**Bayesowskie modele grupowania dla danych regionalnych**
+
+Zaproponować 6 zmiennych opisujących sytuację demograficzną lub gospodarczą powiatów. Na podstawie tych danych przeprowadzić grupowanie powiatów:
+
+•	klasyczną metodą grupowania (np. k-średnich lub grupowaniem hierarchicznym), 
+
+•	bayesowskim modelem mieszaninowym. 
+
+Porównać uzyskane grupy pod względem stabilności, interpretowalności oraz wrażliwości na wybór liczby klastrów. Dodatkowo sprawdzić, czy podejście bayesowskie lepiej radzi sobie z niepewnością przypisania regionów do grup.
+
+# Wstęp
+
+W projekcie wykorzystano dane pochodzące z Banku Danych Lokalnych GUS dla 2023 roku z podziałem na powiaty w Polsce. Zmienne wybrane do analizy to:
+
+•	Gęstość zaludnienia (ludność na 1 km2),
+
+•	Przyrost naturalny na 1000 ludności,
+
+•	Stopa bezrobocia rejestrowanego (w %),
+
+•	Przeciętne miesięczne wynagrodzenie brutto (w zł),
+
+•	Wydatki budżetów powiatu na 1 mieszkańca (w zł),
+
+•	Liczba przestępstw stwierdzonych przez Policję ogółem na 1000 mieszkańców.
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+library(readxl)
+library(dplyr)
+library(factoextra)
+library(mclust)
+library(cluster)
+library(corrplot)
+library(psych)
+library(bayesm)
+library(ggplot2)
+
+set.seed(67)
+
+df_raw <- read_excel("C:/Users/wiki2/OneDrive/Pulpit/Dane4.xlsx")
+df_analiza <- as.data.frame(df_raw)
+rownames(df_analiza) <- make.unique(as.character(df_analiza[[1]]))
+df_num <- df_analiza[, -1]
+```
+
+```{r}
+df_korelacja <- df_num
+colnames(df_korelacja) <- paste0("X", 1:ncol(df_korelacja))
+legenda <- data.frame(Symbol = colnames(df_korelacja), Zmienna = colnames(df_num))
+print(legenda, row.names = FALSE)
+```
+
+Poniżej przedstawiono statystyki opisowe analizowanych zmiennych. Wszystkie zmienne charakteryzują się współczynnikiem zmienności przekraczającym 10%, a więc mogą zostać uwzględnione w dalszej analizie grupowania.
+
+```{r message=FALSE, warning=FALSE}
+cv <- apply(df_num, 2, function(x) (sd(x, na.rm = TRUE) / mean(x, na.rm = TRUE)) * 100)
+
+tabela_statystyk <- data.frame(
+  średnia = round(apply(df_num, 2, function(x) mean(x, na.rm = TRUE)), 3),
+  odchylenie_standardowe = round(apply(df_num, 2, function(x) sd(x, na.rm = TRUE)), 3),
+  minimum = round(apply(df_num, 2, function(x) min(x, na.rm = TRUE)), 3),
+  maksimum = round(apply(df_num, 2, function(x) max(x, na.rm = TRUE)), 3),
+  skośność = round(apply(df_num, 2, function(x) skew(x, na.rm = TRUE)), 3),
+  kurtoza = round(apply(df_num, 2, function(x) kurtosi(x, na.rm = TRUE)), 3),
+  wsp_zmiennosci = round(cv, 3)
+)
+
+print(tabela_statystyk)
+```
+
+Następnym krokiem było obliczenie współczynników korelacji pomiędzy zmiennymi. Aby zmienne mogły zostać wykorzystane w procesie grupowania, wartości współczynników korelacji nie powinny przekraczać 0,9, aby ograniczyć problem współliniowości.
+
+```{r message=FALSE, warning=FALSE}
+macierz_korelacji <- cor(df_korelacja, use = "complete.obs")
+
+corrplot(macierz_korelacji, 
+         method = "color",
+         type = "upper",
+         addCoef.col = "black",
+         tl.col = "black",
+         tl.srt = 0,
+         diag = FALSE,
+         title = "Macierz Korelacji",
+         mar = c(0,0,2,0))
+```
+
+Analiza korelacji wykazała brak silnych zależności pomiędzy badanymi zmiennymi. Najwyższy współczynnik korelacji wystąpił między zmiennymi X1 i X5 i wyniósł 0,54. Ponieważ żadna z wartości nie przekracza przyjętego progu 0,9, wszystkie zmienne mogą zostać uwzględnione w analizie.
+
+# Grupowanie metodą k-średnich
+
+Przed przystąpieniem do analizy skupień konieczne było przeprowadzenie standaryzacji danych. Następnie, w celu wyznaczenia optymalnej liczby klastrów, wykorzystano metodę wykresu łokciowego oraz współczynnik silhouette (wykres sylwetkowy).
+
+```{r message=FALSE, warning=FALSE}
+df_scaled <- scale(df_num)
+
+wykres_lokciowy <- fviz_nbclust(df_scaled, kmeans, method = "wss") +
+  labs(title = "Wykres łokciowy",
+       y = "Całkowita wariancja wewnątrzgrupowa")
+print(wykres_lokciowy)
+
+wykres_sylwetki <- fviz_nbclust(df_scaled, kmeans, method = "silhouette") +
+  labs(title = "Wykres sylwetkowy")
+print(wykres_sylwetki)
+```
+
+Analiza wykresu łokciowego nie daje jednoznacznej odpowiedzi co do optymalnej liczby klastrów, jednak najbardziej uzasadnione byłoby rozważenie podziału na 3 lub 4 grupy.
+
+Wykres silhouette wskazuje, że najlepszą jakość grupowania uzyskuje się przy podziale na 2 klastry, jednak w przypadku zbioru obejmującego 380 powiatów takie uproszczenie byłoby zbyt duże i ograniczałoby interpretację wyników.
+
+Biorąc pod uwagę zarówno wyniki obu metod, jak i potrzebę zachowania odpowiedniego poziomu szczegółowości, ostatecznie zdecydowano się na podział danych na 3 klastry.
+
+```{r message=FALSE, warning=FALSE}
+k_wybrane <- 3
+model_kmeans <- kmeans(df_scaled, centers = k_wybrane, nstart = 100)
+
+df_analiza$Grupa_Kmeans <- model_kmeans$cluster
+
+cat("\nLiczebność klastrów w K-means (k = 3):\n")
+print(table(df_analiza$Grupa_Kmeans)) 
+
+wykres_kmeans <- fviz_cluster(model_kmeans, data = df_scaled, geom = "point", 
+                              ellipse.type = "convex", ggtheme = theme_minimal(),
+                              main = paste("Grupowanie k-średnich (k =",k_wybrane,")"))
+print(wykres_kmeans)
+```
+
+# Grupowanie metodą Warda
+
+W celu uzupełnienia analizy i weryfikacji wcześniejszych wyników dotyczących liczby klastrów, zastosowano również grupowanie hierarchiczne metodą Warda.
+
+```{r message=FALSE, warning=FALSE}
+dystans <- dist(df_scaled, method = "euclidean")
+
+model_ward <- hclust(dystans, method = "ward.D2")
+
+plot(model_ward, labels = FALSE, main = "Dendrogram - Metoda Warda", xlab = "Powiaty", sub = "")
+rect.hclust(model_ward, k = k_wybrane, border = 2:4)
+
+df_analiza$Grupa_Ward <- cutree(model_ward, k = k_wybrane)
+```
+
+Na wykresie wyodrębniono trzy grupy, analogicznie do wyników uzyskanych metodą k-średnich. Otrzymany podział wydaje się dobrze uzasadniony, ponieważ dalsze zwiększanie liczby klastrów prowadziłoby miejscami do rozdzielenia obserwacji w sposób trudny do interpretacji i pozbawiony wyraźnego uzasadnienia merytorycznego.
+
+W konsekwencji można stwierdzić, że podział na trzy klastry jest spójny, stabilny i najlepiej odzwierciedla strukturę badanych danych.
+
+
+# Bayesowski model mieszaninowy Gaussa z estymacją MCMC
+
+Zastosowana w projekcie metoda należy do klasy bayesowskich modeli mieszaninowych rozkładów normalnych (Gaussian Mixture Models, GMM), w których zakłada się, że badane obserwacje pochodzą z kombinacji kilku (w tym przypadku trzech) rozkładów normalnych. Każdy z tych rozkładów odpowiada odrębnej grupie (klastrowi), a przynależność poszczególnych jednostek do klastrów jest traktowana jako zmienna ukryta. W odróżnieniu od podejść klasycznych, parametry modelu nie są estymowane punktowo, lecz opisane za pomocą rozkładów a posteriori. Estymacja w modelu odbywa się przy użyciu algorytmu Gibbsa, będącego metodą Monte Carlo opartą na łańcuchach Markowa (MCMC). Dzięki temu możliwe jest nie tylko przypisanie obserwacji do klastrów, ale również oszacowanie stopnia pewności tego przypisania.
+
+Stworzony został model z liczbą klastrów k = 3, a algorytm MCMC uruchamiany jest 2000 razy, z czego pierwsze 500 iteracji stanowi fazę burn-in i zostaje odrzucone. Na podstawie pozostałych iteracji wyznaczane są prawdopodobieństwa przynależności każdej obserwacji do poszczególnych klastrów. Ostateczna klasyfikacja odbywa się według reguły MAP, czyli przypisania powiatu do klastra o najwyższym prawdopodobieństwie a posteriori. Dodatkowo obliczana jest miara niepewności klasyfikacji jako 1−pmax, pozwalająca identyfikować obserwacje o niejednoznacznej przynależności do grup.
+
+```{r message=FALSE, warning=FALSE}
+y <- as.matrix(df_scaled)
+
+R_iter <- 2000
+burn_in <- 500
+k_bayes <- 3
+
+Data <- list(y = y)
+Prior <- list(ncomp = k_bayes)
+Mcmc <- list(R = R_iter, keep = 1)
+
+model_mcmc <- rnmixGibbs(Data = Data, Prior = Prior, Mcmc = Mcmc)
+
+z_draws <- model_mcmc$nmix$zdraw[-(1:burn_in), , drop = FALSE]
+
+prob_matrix <- apply(z_draws, 2, function(x) {
+  table(factor(x, levels = 1:k_bayes)) / length(x)
+})
+prob_matrix <- t(prob_matrix)
+
+df_analiza$Grupa_Bayes_MCMC <- apply(prob_matrix, 1, which.max)
+
+df_analiza$Niepewnosc_MCMC <- 1 - apply(prob_matrix, 1, max)
+
+cat("\nLICZNOŚCI KLASTRÓW BAYESOWSKICH (k=3)\n")
+print(table(df_analiza$Grupa_Bayes_MCMC))
+
+
+powiaty_niepewne_mcmc <- df_analiza %>%
+  select(1, Grupa_Bayes_MCMC, Niepewnosc_MCMC) %>%
+  arrange(desc(Niepewnosc_MCMC))
+
+cat("\nTop 10 powiatów o najwyższej bayesowskiej niepewności:\n")
+print(head(powiaty_niepewne_mcmc, 10))
+```
+
+Powiat kępiński ma najwyższą niepewność (0,554), co oznacza, że jego przypisanie do klastra jest bardzo niepewne – model w wielu iteracjach zmienia zdanie do której grupy powinien go zaliczyć. Podobnie wysoka niepewność dotyczy powiatu wodzisławskiego i polkowickiego, które również nie mają wyraźnie dominującej jednej grupy. Pozostałe powiaty z listy mają nieco niższe wartości (około 0,30–0,37), co nadal oznacza brak pełnej jednoznaczności, ale już z większą przewagą jednego klastra.
+
+
+# Porównanie metod klasycznych i Bayesowskich
+
+```{r message=FALSE, warning=FALSE}
+
+cat("\nTabela krzyżowa: K-means vs Bayes\n")
+tabela_porownania <- table(K_means = df_analiza$Grupa_Kmeans, 
+                           MCMC = df_analiza$Grupa_Bayes_MCMC)
+print(tabela_porownania)
+
+ari_score <- adjustedRandIndex(df_analiza$Grupa_Kmeans, df_analiza$Grupa_Bayes_MCMC)
+cat(sprintf("\n\nIndeks ARI (zgodność modeli k-means i Bayesa): %.4f\n", ari_score))
+
+ari_score2 <- adjustedRandIndex(df_analiza$Grupa_Ward, df_analiza$Grupa_Bayes_MCMC)
+cat(sprintf("\nIndeks ARI (zgodność modeli Warda i Bayesa): %.4f\n", ari_score2))
+
+ari_score3 <- adjustedRandIndex(df_analiza$Grupa_Ward, df_analiza$Grupa_Kmeans)
+cat(sprintf("\nIndeks ARI (zgodność modeli Warda i k-means): %.4f\n", ari_score3))
+```
+
+Porównanie wyników klasyfikacji pokazuje umiarkowaną zgodność pomiędzy metodami klasycznymi (k-średnich i Ward) a podejściem bayesowskim. Tabela krzyżowa wskazuje, że największa część obserwacji w klastrach k-średnich 1 i 2 została przypisana w modelu bayesowskim głównie do klastra 2, natomiast klaster 3 z k-średnich w większym stopniu odpowiada klastrom 1 i 3 w podejściu bayesowskim. Oznacza to, że struktura grupowania jest częściowo spójna, ale nie w pełni zgodna między metodami.
+
+Najwyższą zgodność (wartość indeksu ARI) uzyskano pomiędzy metodą Warda i k-means (ARI = 0,6642), co wskazuje na stabilną strukturę klastrów w tych podejściach. Zgodność między metodą Warda a modelem bayesowskim jest już niższa (ARI = 0,3919), podobnie jak między k-means a modelem bayesowskim (ARI = 0,3470), co świadczy o istotnych różnicach między podejściem deterministycznym a probabilistycznym. Wyniki sugerują, że metody klasyczne generują bardziej zbieżne i stabilne podziały, natomiast model bayesowski wprowadza większą elastyczność i pozwala na bardziej „miękkie” granice między klastrami, co naturalnie obniża poziom zgodności z pozostałymi metodami.
+
+```{r message=FALSE, warning=FALSE}
+cat("\nŚREDNIE WARTOŚCI W KLASTRACH: K-MEANS\n")
+profil_kmeans <- df_analiza %>%
+  group_by(Grupa_Kmeans) %>%
+  summarise(across(all_of(colnames(df_num)), mean, na.rm = TRUE))
+print(profil_kmeans, width=Inf)
+
+cat("\nŚREDNIE WARTOŚCI W KLASTRACH: BAYES\n")
+profil_bayes <- df_analiza %>%
+  group_by(Grupa_Bayes_MCMC) %>%
+  summarise(across(all_of(colnames(df_num)), mean, na.rm = TRUE))
+print(profil_bayes, width=Inf)
+```
+
+W przypadku k-means klaster 1 obejmuje powiaty o najniższej gęstości zaludnienia, najniższym przyroście naturalnym, wysokim bezrobociu i niskich wynagrodzeniach, co wskazuje na słabiej rozwinięte gospodarczo obszary. Klaster 2 ma charakter pośredni, cechuje się umiarkowaną gęstością zaludnienia i przeciętnym poziomem wynagrodzeń, co odpowiada stabilnym, średnio rozwiniętym powiatom. Klaster 3 wyróżnia się bardzo wysoką gęstością zaludnienia oraz najwyższymi wynagrodzeniami, co można interpretować jako obszary silnie zurbanizowane.
+
+W modelu bayesowskim klaster 1 skupia powiaty o wysokiej gęstości zaludnienia i podwyższonych wydatkach oraz poziomie przestępczości, co sugeruje bardziej miejskie powiaty. Klaster 2 obejmuje słabsze gospodarczo powiaty o niskiej gęstości zaludnienia, wyższym bezrobociu i najniższych wynagrodzeniach, natomiast klaster 3 odpowiada najbardziej rozwiniętym obszarom o bardzo wysokiej gęstości zaludnienia i najwyższych dochodach, a także najwyższym (choć wciąż ujemnnym) wskaźniku przyrostu naturalnego.
+
+# Wizualizacja wyników modelu bayesowskiego
+
+```{r message=FALSE, warning=FALSE}
+pca_res <- prcomp(df_scaled)
+df_plot <- data.frame(
+  PCA1 = pca_res$x[, 1],
+  PCA2 = pca_res$x[, 2],
+  Klaster = as.factor(df_analiza$Grupa_Bayes_MCMC),
+  Niepewnosc = df_analiza$Niepewnosc_MCMC
+)
+
+wykres_niepewnosci <- ggplot(df_plot, aes(x = PCA1, y = PCA2, color = Klaster, size = Niepewnosc)) +
+  geom_point(alpha = 0.7) +
+  scale_size_continuous(range = c(1, 8), name = "Niepewność MCMC") +
+  theme_minimal() +
+  scale_color_brewer(palette = "Set1", name = "Grupa Bayes") +
+  labs(title = "Wizualizacja grup MCMC i niepewności przypisania",
+       x = "Główna Składowa 1", 
+       y = "Główna Składowa 2")
+
+print(wykres_niepewnosci)
+```
+
+Na wykresie najbardziej wyróżnia się zwarta grupa 2 (niebieska), tworząca gęste skupienie. Punkty wchodzące w jej skład są najmniejsze, co oznacza, że model sklasyfikował te powiaty z bardzo dużą pewnością. Dopiero powiaty leżące bliżej pozostałych grup zwiększają swoją niepewność przynależności. Środkową część wykresu zajmuje "luźniejsza" grupa 3 (zielona). Choć w jej środku punkty są stosunkowo małe, to na obrzeżach stają się coraz większe, co wskazuje na rosnącą niepewność przypisania. Z kolei grupa 1 (czerwona) to zbiór nielicznych, bardzej rozproszonych punktów. Ich wielkość sygnalizuje sporą niepewność algorytmu co do ich przypisania.
+
+# Badanie wrażliwości na wybór liczby klastrów
+
+Aby sprawdzić, jak modyfikacja liczby klastrów wpływa na wyniki grupowania oraz stabilność uzyskanych struktur, przeprowadzono dodatkowe badania, w których liczba klastrów została zmieniona odpowiednio na k = 4 oraz k = 2. Analiza miała na celu ocenę reakcji dwóch podejść: klasycznej metody k-średnich oraz bayesowskiego modelu mieszaninowego na zmianę tego parametru.
+
+## k = 4
+
+```{r message=FALSE, warning=FALSE}
+k_test <- 4
+
+set.seed(67)
+model_kmeans_test <- kmeans(df_scaled, centers = k_test, nstart = 100)
+df_analiza$Grupa_Kmeans_k4 <- model_kmeans_test$cluster
+
+cat("\nLiczebność klastrów w K-means (k = 4):\n")
+print(table(df_analiza$Grupa_Kmeans_k4)) 
+
+
+wykres_kmeans2 <- fviz_cluster(model_kmeans_test, data = df_scaled, geom = "point", 
+                              ellipse.type = "convex", ggtheme = theme_minimal(),
+                              main = paste("Grupowanie k-średnich (k = 4)"))
+print(wykres_kmeans2)
+```
+
+Algorytm k-średnich podzielił zbiór danych na cztery klastry o liczności: 58, 145, 16 oraz 161 obserwacji. Uwagę zwraca przede wszystkim klaster 3, który liczy zaledwie 16 powiatów i jest wyraźnie mniejszy od pozostałych grup. Dodatkowo na wykresie można zauważyć, że w dużym stopniu pokrywa się on z klastrem 1, a granica między tymi grupami nie jest wyraźna. Może to wskazywać, że klaster 3 nie stanowi odrębnej, naturalnej grupy obserwacji, lecz powstał w wyniku dodatkowego podziału większego klastra po zwiększeniu liczby grup do k=4.
+
+
+```{r message=FALSE, warning=FALSE}
+Prior_test <- list(ncomp = k_test)
+
+model_mcmc_test <- rnmixGibbs(Data = Data, Prior = Prior_test, Mcmc = Mcmc)
+
+z_draws_test <- model_mcmc_test$nmix$zdraw[-(1:burn_in), , drop = FALSE]
+
+prob_matrix_test <- apply(z_draws_test, 2, function(x) {
+  table(factor(x, levels = 1:k_test)) / length(x)
+})
+prob_matrix_test <- t(prob_matrix_test)
+
+df_analiza$Grupa_Bayes_k4 <- apply(prob_matrix_test, 1, which.max)
+df_analiza$Niepewnosc_MCMC_k4 <- 1 - apply(prob_matrix_test, 1, max)
+
+cat("\nLICZNOŚCI KLASTRÓW BAYESOWSKICH (k=4)\n")
+print(table(df_analiza$Grupa_Bayes_k4))
+
+cat("\nPORÓWNANIE ŚREDNIEJ NIEPEWNOŚCI BAYESOWSKIEJ\n")
+cat(sprintf("Średnia niepewność dla k=3: %.4f\n", mean(df_analiza$Niepewnosc_MCMC)))
+cat(sprintf("Średnia niepewność dla k=4: %.4f\n", mean(df_analiza$Niepewnosc_MCMC_k4)))
+
+df_plot_test <- data.frame(
+  PCA1 = pca_res$x[, 1],
+  PCA2 = pca_res$x[, 2],
+  Klaster = as.factor(df_analiza$Grupa_Bayes_k4),
+  Niepewnosc = df_analiza$Niepewnosc_MCMC_k4
+)
+
+wykres_niepewnosci_k4 <- ggplot(df_plot_test, aes(x = PCA1, y = PCA2, color = Klaster, size = Niepewnosc)) +
+  geom_point(alpha = 0.7) +
+  scale_size_continuous(range = c(1, 8), name = "Niepewność MCMC (k=4)") +
+  theme_minimal() +
+  scale_color_brewer(palette = "Set1", name = "Grupa Bayes (k=4)") +
+  labs(title = "Wizualizacja grup MCMC i niepewności dla k = 4",
+       x = "Główna Składowa 1", 
+       y = "Główna Składowa 2")
+
+print(wykres_niepewnosci_k4)
+```
+
+W przypadku modelu bayesowskiego zmiana liczby klastrów wpłynęła nie tylko na liczebność grup, ale również na poziom niepewności przypisań obserwacji. Średnia niepewność klasyfikacji wzrosła z 0.0378 do 0.0412, co wskazuje na większe rozproszenie rozkładów a posteriori oraz mniejszą pewność klasyfikacji. Potwierdza to również analiza wykresu – klastry są mniej zwarte, granice pomiędzy nimi stają się mniej wyraźne, a poziom niepewności obserwacji w obszarach gdzie grupy się "stykają" wyraźnie wzrasta. Grupa 3 (zielona) jest najmniej liczna i wygląda raczej na „dodatkowy” podział większej struktury niż wyraźnie odrębny klaster.
+
+## k = 2
+
+```{r message=FALSE, warning=FALSE}
+k_test2 <- 2
+
+set.seed(67)
+model_kmeans_test2 <- kmeans(df_scaled, centers = k_test2, nstart = 100)
+df_analiza$Grupa_Kmeans_k2 <- model_kmeans_test2$cluster
+
+cat("\nLiczebność klastrów w K-means (k = 2):\n")
+print(table(df_analiza$Grupa_Kmeans_k2)) 
+
+
+wykres_kmeans3 <- fviz_cluster(model_kmeans_test2, data = df_scaled, geom = "point", 
+                              ellipse.type = "convex", ggtheme = theme_minimal(),
+                              main = paste("Grupowanie k-średnich (k = 2)"))
+print(wykres_kmeans3)
+```
+
+
+
+```{r message=FALSE, warning=FALSE}
+Prior_test2 <- list(ncomp = k_test2)
+
+model_mcmc_test2 <- rnmixGibbs(Data = Data, Prior = Prior_test2, Mcmc = Mcmc)
+
+z_draws_test2 <- model_mcmc_test2$nmix$zdraw[-(1:burn_in), , drop = FALSE]
+
+prob_matrix_test2 <- apply(z_draws_test2, 2, function(x) {
+  table(factor(x, levels = 1:k_test2)) / length(x)
+})
+prob_matrix_test2 <- t(prob_matrix_test2)
+
+df_analiza$Grupa_Bayes_k2 <- apply(prob_matrix_test2, 1, which.max)
+df_analiza$Niepewnosc_MCMC_k2 <- 1 - apply(prob_matrix_test2, 1, max)
+
+cat("\nLICZNOŚCI KLASTRÓW BAYESOWSKICH (k=2)\n")
+print(table(df_analiza$Grupa_Bayes_k2))
+
+cat("\nPORÓWNANIE ŚREDNIEJ NIEPEWNOŚCI BAYESOWSKIEJ\n")
+cat(sprintf("Średnia niepewność dla k=3: %.4f\n", mean(df_analiza$Niepewnosc_MCMC)))
+cat(sprintf("Średnia niepewność dla k=4: %.4f\n", mean(df_analiza$Niepewnosc_MCMC_k4)))
+cat(sprintf("Średnia niepewność dla k=2: %.4f\n", mean(df_analiza$Niepewnosc_MCMC_k2)))
+
+df_plot_test2 <- data.frame(
+  PCA1 = pca_res$x[, 1],
+  PCA2 = pca_res$x[, 2],
+  Klaster = as.factor(df_analiza$Grupa_Bayes_k2),
+  Niepewnosc = df_analiza$Niepewnosc_MCMC_k2
+)
+
+wykres_niepewnosci_k2<- ggplot(df_plot_test2, aes(x = PCA1, y = PCA2, color = Klaster, size = Niepewnosc)) +
+  geom_point(alpha = 0.7) +
+  scale_size_continuous(range = c(1, 8), name = "Niepewność MCMC (k=2)") +
+  theme_minimal() +
+  scale_color_brewer(palette = "Set1", name = "Grupa Bayes (k=2)") +
+  labs(title = "Wizualizacja grup MCMC i niepewności dla k = 2",
+       x = "Główna Składowa 1", 
+       y = "Główna Składowa 2")
+
+print(wykres_niepewnosci_k2)
+```
+
+Analiza skupień dla k=2 pokazuje wyraźny spadek średniej niepewności przypisań bayesowskich. Wskaźnik ten osiągnął poziom 0.0111, co oznacza istotne obniżenie w porównaniu zarówno do k=3 (0.0378), jak i k=4 (0.0412). Na wykresie dominują punkty o niewielkiej niepewności przypisania, a obszary przejściowe pomiędzy grupami są wyraźnie węższe i bardziej skoncentrowane. Oznacza to, że przy dwuklasowym podziale model bardzo jednoznacznie rozdziela obserwacje, wahając się jedynie na granicach grup.
+
+Uzyskane wyniki potwierdzają wysoką wrażliwość modelu bayesowskiego na zmianę liczby klastrów. Umożliwia to jednak weryfikację przyjętej liczby grup poprzez analizę poziomu niepewności przypisań, gdyż model w sposób naturalny „karze” podziały niedopasowane do struktury danych poprzez wzrost niepewności a posteriori, natomiast „nagradza” konfiguracje lepiej zgodne ze strukturą danych (jak w tym przypadku widoczny spadek niepewności dla k=2). Należy jednak uwzględnić fakt, że więcej klastrów oznacza więcej granic między grupami, co w przypadku mniej odrębnych struktur naturalnie skutkuje wzrostem niepewności.
